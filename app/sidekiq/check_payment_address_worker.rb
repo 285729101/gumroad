@@ -4,42 +4,50 @@ class CheckPaymentAddressWorker
   include Sidekiq::Job
   sidekiq_options retry: 0, queue: :default
 
+  CHECK_PAYMENT_ADDRESS_AUTHOR_NAME = "CheckPaymentAddress"
+
   def perform(user_id)
     user = User.find_by(id: user_id)
-    return unless user&.can_flag_for_fraud?
+    return if !user.can_flag_for_fraud? || user.payment_address.blank?
 
-    should_flag = payment_address_matches_suspended_account?(user) ||
-                  stripe_fingerprint_matches_suspended_account?(user)
+    banned_accounts_with_same_payment_address = User.where(
+      payment_address: user.payment_address,
+      user_risk_state: ["suspended_for_tos_violation", "suspended_for_fraud"]
+    ).order(updated_at: :desc)
 
-    user.flag_for_fraud!(author_name: "CheckPaymentAddress") if should_flag
+    blocked_email = BlockedObject.find_active_object(user.payment_address)
+
+    suspended_for_fraud_uids = banned_accounts_with_same_payment_address.with_user_risk_state(:suspended_for_fraud).pluck(:external_id)
+    suspended_for_tos_violation_uids = banned_accounts_with_same_payment_address.with_user_risk_state(:suspended_for_tos_violation).pluck(:external_id)
+    has_fraudulent_activity_on_other_accounts = suspended_for_fraud_uids.present? || blocked_email.present?
+
+    if suspended_for_tos_violation_uids.present? && (user.compliant? || user.not_reviewed?) && !has_fraudulent_activity_on_other_accounts
+      user.put_on_probation!(
+        author_name: CHECK_PAYMENT_ADDRESS_AUTHOR_NAME,
+        content: "Probated (payouts suspended) automatically on #{self.class.formatted_date} because of usage of payment address #{user.payment_address} (from suspended for TOS violation #{self.class.pluralize_user_label(suspended_for_tos_violation_uids.count)} #{self.class.format_uids(suspended_for_tos_violation_uids)})"
+      )
+    elsif has_fraudulent_activity_on_other_accounts
+      source = if suspended_for_fraud_uids.present?
+        "from suspended for fraud #{self.class.pluralize_user_label(suspended_for_fraud_uids.count)} #{self.class.format_uids(suspended_for_fraud_uids)}"
+      else
+        "from a fraudulent purchase"
+      end
+      user.flag_for_fraud!(
+        author_name: CHECK_PAYMENT_ADDRESS_AUTHOR_NAME,
+        content: "Flagged for fraud automatically on #{self.class.formatted_date} because of usage of payment address #{user.payment_address} (#{source})"
+      )
+    end
   end
 
-  private
-    def payment_address_matches_suspended_account?(user)
-      return false if user.payment_address.blank?
+  def self.format_uids(uids)
+    uids.map { "##{_1}" }.to_sentence
+  end
 
-      banned_accounts_with_same_payment_address = User.where(
-        payment_address: user.payment_address,
-        user_risk_state: User::Risk::SUSPENDED_STATES
-      )
+  def self.formatted_date
+    Time.current.to_fs(:formatted_date_full_month)
+  end
 
-      blocked_email = BlockedObject.find_active_object(user.payment_address)
-
-      banned_accounts_with_same_payment_address.exists? || blocked_email.present?
-    end
-
-    def stripe_fingerprint_matches_suspended_account?(user)
-      fingerprints = user.alive_bank_accounts.where.not(stripe_fingerprint: [nil, ""]).distinct.pluck(:stripe_fingerprint)
-      return false if fingerprints.empty?
-
-      suspended_accounts_with_same_fingerprint = BankAccount
-        .joins(:user)
-        .where(stripe_fingerprint: fingerprints)
-        .where.not(user_id: user.id)
-        .where(users: { user_risk_state: User::Risk::SUSPENDED_STATES })
-
-      return true if suspended_accounts_with_same_fingerprint.exists?
-
-      BlockedObject.find_active_objects(fingerprints).present?
-    end
+  def self.pluralize_user_label(count)
+    count == 1 ? "User" : "Users"
+  end
 end
