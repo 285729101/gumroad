@@ -577,6 +577,25 @@ describe "Products Page Scenario", type: :system, js: true do
       end
       expect(page).to have_alert(text: "Product deleted!")
     end
+
+    it "keeps the search bar visible when no products match" do
+      product = create(:product, user: seller, name: "Digital Art Pack")
+      visit(products_path)
+
+      select_disclosure "Toggle Search" do
+        expect(page).to have_field("Search products")
+      end
+      fill_in "Search products", with: "nonexistentproduct"
+      wait_for_ajax
+
+      expect(page).to have_field("Search products")
+      expect(page).not_to have_content("Digital Art Pack")
+
+      fill_in "Search products", with: ""
+      wait_for_ajax
+
+      expect(page).to have_content("Digital Art Pack")
+    end
   end
 
   describe "dashboard stats" do
