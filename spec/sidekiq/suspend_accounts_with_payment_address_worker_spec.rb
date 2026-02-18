@@ -2,130 +2,53 @@
 
 describe SuspendAccountsWithPaymentAddressWorker do
   describe "#perform" do
-    context "with payment address" do
-      before do
-        @user = create(:user, payment_address: "sameuser@paypal.com")
-        @user_2 = create(:user, payment_address: "sameuser@paypal.com")
-        create(:user) # admin user
-      end
-
-      it "suspends other accounts with the same payment address" do
-        described_class.new.perform(@user.id)
-
-        expect(@user_2.reload.suspended?).to be(true)
-        expect(@user_2.comments.first.content).to eq("Flagged for fraud automatically on #{Time.current.to_fs(:formatted_date_full_month)} because of usage of payment address #{@user.payment_address} (from User##{@user.id})")
-        expect(@user_2.comments.last.content).to eq("Suspended for fraud automatically on #{Time.current.to_fs(:formatted_date_full_month)} because of usage of payment address #{@user.payment_address} (from User##{@user.id})")
-      end
-
-      it "does not suspend already suspended users with same payment address" do
-        @user_2.flag_for_fraud!(author_name: "test")
-        @user_2.suspend_for_fraud!(author_name: "test")
-        initial_comment_count = @user_2.comments.count
-
-        described_class.new.perform(@user.id)
-
-        expect(@user_2.reload.comments.count).to eq(initial_comment_count)
-      end
+    before do
+      @suspended_user = create(:user, user_risk_state: "suspended_for_fraud", payment_address: "sameuser@paypal.com")
     end
 
-    context "with stripe fingerprint" do
-      before do
-        @user = create(:user)
-        @user_2 = create(:user)
-        @user_3 = create(:user)
+    it "suspends other accounts with the same payment address" do
+      @user_2 = create(:user, payment_address: "sameuser@paypal.com")
 
-        @bank_account_1 = create(:ach_account, user: @user, stripe_fingerprint: "same_fingerprint_123")
-        @bank_account_2 = create(:ach_account, user: @user_2, stripe_fingerprint: "same_fingerprint_123")
-        @bank_account_3 = create(:ach_account, user: @user_3, stripe_fingerprint: "different_fingerprint")
-      end
+      described_class.new.perform(@suspended_user.id)
 
-      it "suspends other accounts with the same stripe fingerprint" do
-        described_class.new.perform(@user.id)
-
-        expect(@user_2.reload.suspended?).to be(true)
-        expect(@user_3.reload.suspended?).to be(false)
-      end
-
-      it "creates both flagged and suspended comments with fingerprint details" do
-        described_class.new.perform(@user.id)
-
-        expect(@user_2.reload.comments.first.content).to eq("Flagged for fraud automatically on #{Time.current.to_fs(:formatted_date_full_month)} because of usage of bank account fingerprint same_fingerprint_123 (from User##{@user.id})")
-        expect(@user_2.comments.last.content).to eq("Suspended for fraud automatically on #{Time.current.to_fs(:formatted_date_full_month)} because of usage of bank account fingerprint same_fingerprint_123 (from User##{@user.id})")
-      end
-
-      it "does not suspend if fingerprint is blank" do
-        @bank_account_1.update!(stripe_fingerprint: nil)
-
-        described_class.new.perform(@user.id)
-
-        expect(@user_2.reload.suspended?).to be(false)
-      end
-
-      it "does not suspend users whose bank accounts are deleted" do
-        @bank_account_2.mark_deleted!
-
-        described_class.new.perform(@user.id)
-
-        expect(@user_2.reload.suspended?).to be(false)
-      end
-
-      it "does not suspend already suspended users" do
-        @user_2.flag_for_fraud!(author_name: "test")
-        @user_2.suspend_for_fraud!(author_name: "test")
-        initial_comment_count = @user_2.comments.count
-
-        described_class.new.perform(@user.id)
-
-        expect(@user_2.reload.comments.count).to eq(initial_comment_count)
-      end
-
-      it "still suspends related accounts even if suspended user's bank account is deleted" do
-        @bank_account_1.mark_deleted!
-
-        described_class.new.perform(@user.id)
-
-        expect(@user_2.reload.suspended?).to be(true)
-        expect(@user_2.comments.first.content).to include("bank account fingerprint same_fingerprint_123")
-      end
-
-      it "checks all fingerprints when suspended user has multiple bank accounts" do
-        create(:ach_account, user: @user, stripe_fingerprint: "another_fingerprint")
-        user_with_another_fingerprint = create(:user)
-        create(:ach_account, user: user_with_another_fingerprint, stripe_fingerprint: "another_fingerprint")
-
-        described_class.new.perform(@user.id)
-
-        expect(@user_2.reload.suspended?).to be(true)
-        expect(user_with_another_fingerprint.reload.suspended?).to be(true)
-      end
-
-      it "uses the matching fingerprint in the comment when user has multiple fingerprints" do
-        create(:ach_account, user: @user, stripe_fingerprint: "another_fingerprint")
-        user_with_another_fingerprint = create(:user)
-        create(:ach_account, user: user_with_another_fingerprint, stripe_fingerprint: "another_fingerprint")
-
-        described_class.new.perform(@user.id)
-
-        expect(user_with_another_fingerprint.reload.comments.first.content).to include("another_fingerprint")
-      end
+      expect(@user_2.reload.suspended?).to be(true)
+      expect(@user_2.comments.first.content).to eq("Flagged for fraud automatically on #{Time.current.to_fs(:formatted_date_full_month)} because of usage of payment address #{@suspended_user.payment_address} (from User##{@suspended_user.id})")
+      expect(@user_2.comments.last.content).to eq("Suspended for fraud automatically on #{Time.current.to_fs(:formatted_date_full_month)} because of usage of payment address #{@suspended_user.payment_address} (from User##{@suspended_user.id})")
+      expect(@user_2.comments.first.author_name).to eq(SuspendAccountsWithPaymentAddressWorker::SUSPEND_ACCOUNTS_WITH_PAYMENT_ADDRESS_AUTHOR_NAME)
+      expect(@user_2.comments.last.author_name).to eq(SuspendAccountsWithPaymentAddressWorker::SUSPEND_ACCOUNTS_WITH_PAYMENT_ADDRESS_AUTHOR_NAME)
     end
 
-    context "with both payment address and stripe fingerprint" do
-      before do
-        @user = create(:user, payment_address: "sameuser@paypal.com")
-        @user_paypal_match = create(:user, payment_address: "sameuser@paypal.com")
-        @user_fingerprint_match = create(:user)
+    it "does not suspend already suspended users or verified users" do
+      suspended_fraud_seller = create(:user, payment_address: "sameuser@paypal.com", user_risk_state: "suspended_for_fraud")
+      suspended_tos_seller = create(:user, payment_address: "sameuser@paypal.com", user_risk_state: "suspended_for_tos_violation")
+      verified_seller = create(:user, payment_address: "sameuser@paypal.com", verified: true, user_risk_state: "compliant")
 
-        @bank_account_1 = create(:ach_account, user: @user, stripe_fingerprint: "same_fingerprint_123")
-        @bank_account_2 = create(:ach_account, user: @user_fingerprint_match, stripe_fingerprint: "same_fingerprint_123")
-      end
+      described_class.new.perform(@suspended_user.id)
 
-      it "suspends accounts matching either payment address or stripe fingerprint" do
-        described_class.new.perform(@user.id)
+      expect(suspended_fraud_seller.reload.suspended_for_fraud?).to be(true)
+      expect(suspended_tos_seller.reload.suspended_for_tos_violation?).to be(true)
+      expect(verified_seller.reload.compliant?).to be(true)
 
-        expect(@user_paypal_match.reload.suspended?).to be(true)
-        expect(@user_fingerprint_match.reload.suspended?).to be(true)
-      end
+      expect(suspended_fraud_seller.comments.count).to eq(0)
+      expect(suspended_tos_seller.comments.count).to eq(0)
+      expect(verified_seller.comments.count).to eq(0)
+    end
+
+    it "does nothing if payment_address is blank" do
+      suspended_seller_no_payment = create(:user, user_risk_state: "suspended_for_fraud", payment_address: nil)
+      compliant_seller = create(:user, payment_address: "sameuser@paypal.com", user_risk_state: "compliant")
+
+      described_class.new.perform(suspended_seller_no_payment.id)
+
+      expect(compliant_seller.reload.suspended?).to be(false)
+    end
+
+    it "raises error if user is not in suspended_for_fraud state" do
+      compliant_seller = create(:user, user_risk_state: "compliant", payment_address: "sameuser@paypal.com")
+
+      expect do
+        described_class.new.perform(compliant_seller.id)
+      end.to raise_error(ActiveRecord::RecordNotFound)
     end
   end
 end
